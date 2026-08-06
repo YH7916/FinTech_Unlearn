@@ -62,9 +62,24 @@ def parse_args():
     parser.add_argument("--skip-gold", action="store_true", help="Skip Gold retrain to save time.")
     parser.add_argument("--force-retrain", action="store_true", help="Ignore existing checkpoints and retrain.")
     parser.add_argument(
+        "--force-ea-gpbt",
+        action="store_true",
+        help="Retrain only the EA-GPBT checkpoint when it already exists.",
+    )
+    parser.add_argument(
         "--run-ea-gpbt",
         action="store_true",
         help="Also run Entanglement-Aware Gradient-Projected Bad Teacher.",
+    )
+    parser.add_argument(
+        "--only-ea-gpbt",
+        action="store_true",
+        help="Reuse an existing base checkpoint and baseline CSV, then run/evaluate EA-GPBT only.",
+    )
+    parser.add_argument(
+        "--baseline-results",
+        default=None,
+        help="Existing unlearning_results.csv to merge when --only-ea-gpbt is used.",
     )
     parser.add_argument(
         "--related-retain-ratio",
@@ -294,6 +309,10 @@ def main():
     args = parse_args()
     if not 0 < args.related_retain_ratio <= 1:
         raise ValueError("--related-retain-ratio must be in the interval (0, 1]")
+    if args.only_ea_gpbt:
+        args.run_ea_gpbt = True
+        if args.baseline_results is None:
+            raise ValueError("--only-ea-gpbt requires --baseline-results")
     if args.quick:
         args.base_epochs = min(args.base_epochs, 1)
         args.gold_epochs = min(args.gold_epochs, 1)
@@ -383,7 +402,12 @@ def main():
         fit_one_cycle(args.base_epochs, model, loaders["train"], loaders["retain_valid"], device=device)
         torch.save(model.state_dict(), base_ckpt)
 
-    load_or_train(base_ckpt, train_base, args.force_retrain)
+    if args.only_ea_gpbt and not base_ckpt.exists():
+        raise FileNotFoundError(
+            f"--only-ea-gpbt requires an existing base checkpoint at {base_ckpt}. "
+            "Use the same --out-dir as the completed baseline run."
+        )
+    load_or_train(base_ckpt, train_base, args.force_retrain and not args.only_ea_gpbt)
 
     def load_base():
         model = new_model(pretrained=False)
@@ -419,48 +443,35 @@ def main():
         return row
 
     original = load_base()
-    rows.append(full_eval("Original", original))
+    if args.only_ea_gpbt:
+        baseline_results = Path(args.baseline_results)
+        if not baseline_results.exists():
+            raise FileNotFoundError(f"Baseline results CSV not found: {baseline_results}")
+        rows = pd.read_csv(baseline_results).to_dict("records")
+    else:
+        rows.append(full_eval("Original", original))
 
-    if not args.skip_gold:
-        def train_gold():
-            gold = new_model()
-            fit_one_cycle(args.gold_epochs, gold, loaders["retain_train"], loaders["retain_valid"], device=device)
-            torch.save(gold.state_dict(), gold_ckpt)
+        if not args.skip_gold:
+            def train_gold():
+                gold = new_model()
+                fit_one_cycle(args.gold_epochs, gold, loaders["retain_train"], loaders["retain_valid"], device=device)
+                torch.save(gold.state_dict(), gold_ckpt)
 
-        load_or_train(gold_ckpt, train_gold, args.force_retrain)
-        gold = new_model(pretrained=False)
-        gold.load_state_dict(torch.load(gold_ckpt, map_location=device))
-        rows.append(full_eval("Gold", gold))
+            load_or_train(gold_ckpt, train_gold, args.force_retrain)
+            gold = new_model(pretrained=False)
+            gold.load_state_dict(torch.load(gold_ckpt, map_location=device))
+            rows.append(full_eval("Gold", gold))
 
-    amnesiac = load_base()
-    fit_one_unlearning_cycle(
-        args.amnesiac_epochs, amnesiac, loaders["amnesiac_train"], loaders["retain_valid"], lr=0.0001, device=device
-    )
-    rows.append(full_eval("Amnesiac", amnesiac))
-    torch.save(amnesiac.state_dict(), out_dir / "amnesiac.pt")
+        amnesiac = load_base()
+        fit_one_unlearning_cycle(
+            args.amnesiac_epochs, amnesiac, loaders["amnesiac_train"], loaders["retain_valid"], lr=0.0001, device=device
+        )
+        rows.append(full_eval("Amnesiac", amnesiac))
+        torch.save(amnesiac.state_dict(), out_dir / "amnesiac.pt")
 
-    badteacher = load_base()
-    blindspot_unlearner(
-        model=badteacher,
-        unlearning_teacher=incompetent_teacher,
-        full_trained_teacher=load_base().eval(),
-        retain_data=retain_train_subset,
-        forget_data=forget_train,
-        epochs=args.badteacher_epochs,
-        lr=0.0001,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        device=device,
-        KL_temperature=1,
-    )
-    rows.append(full_eval("Bad Teacher", badteacher))
-    torch.save(badteacher.state_dict(), out_dir / "badteacher.pt")
-
-    retain_ce_weights = args.retain_ce_weights or [args.retain_ce_weight]
-    for retain_ce_weight in retain_ce_weights:
-        retain_aware = load_base()
-        blindspot_unlearner_retain_aware(
-            model=retain_aware,
+        badteacher = load_base()
+        blindspot_unlearner(
+            model=badteacher,
             unlearning_teacher=incompetent_teacher,
             full_trained_teacher=load_base().eval(),
             retain_data=retain_train_subset,
@@ -471,17 +482,36 @@ def main():
             num_workers=args.num_workers,
             device=device,
             KL_temperature=1,
-            retain_ce_weight=retain_ce_weight,
         )
-        if len(retain_ce_weights) == 1:
-            method_name = "Bad Teacher + Retain (Ours)"
-            ckpt_name = "retain_aware_badteacher.pt"
-        else:
-            method_name = f"Bad Teacher + Retain lambda={retain_ce_weight:g}"
-            lambda_tag = f"{retain_ce_weight:g}".replace(".", "p")
-            ckpt_name = f"retain_aware_badteacher_lambda_{lambda_tag}.pt"
-        rows.append(full_eval(method_name, retain_aware))
-        torch.save(retain_aware.state_dict(), out_dir / ckpt_name)
+        rows.append(full_eval("Bad Teacher", badteacher))
+        torch.save(badteacher.state_dict(), out_dir / "badteacher.pt")
+
+        retain_ce_weights = args.retain_ce_weights or [args.retain_ce_weight]
+        for retain_ce_weight in retain_ce_weights:
+            retain_aware = load_base()
+            blindspot_unlearner_retain_aware(
+                model=retain_aware,
+                unlearning_teacher=incompetent_teacher,
+                full_trained_teacher=load_base().eval(),
+                retain_data=retain_train_subset,
+                forget_data=forget_train,
+                epochs=args.badteacher_epochs,
+                lr=0.0001,
+                batch_size=args.batch_size,
+                num_workers=args.num_workers,
+                device=device,
+                KL_temperature=1,
+                retain_ce_weight=retain_ce_weight,
+            )
+            if len(retain_ce_weights) == 1:
+                method_name = "Bad Teacher + Retain (Ours)"
+                ckpt_name = "retain_aware_badteacher.pt"
+            else:
+                method_name = f"Bad Teacher + Retain lambda={retain_ce_weight:g}"
+                lambda_tag = f"{retain_ce_weight:g}".replace(".", "p")
+                ckpt_name = f"retain_aware_badteacher_lambda_{lambda_tag}.pt"
+            rows.append(full_eval(method_name, retain_aware))
+            torch.save(retain_aware.state_dict(), out_dir / ckpt_name)
 
     if args.run_ea_gpbt:
         print("Selecting retain samples related to the forget set for EA-GPBT...")
@@ -498,23 +528,28 @@ def main():
         meta["ea_gpbt_related_stats"] = related_stats
         (out_dir / "experiment_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
+        ea_ckpt = out_dir / "ea_gpbt.pt"
         ea_gpbt = load_base()
-        entanglement_aware_unlearner(
-            model=ea_gpbt,
-            unlearning_teacher=incompetent_teacher,
-            full_trained_teacher=load_base().eval(),
-            retain_data=related_retain,
-            forget_data=forget_train,
-            epochs=args.badteacher_epochs,
-            lr=0.0001,
-            batch_size=args.batch_size,
-            num_workers=args.num_workers,
-            device=device,
-            KL_temperature=1,
-            retain_ce_weight=args.retain_ce_weight,
-        )
+        if ea_ckpt.exists() and not (args.force_retrain or args.force_ea_gpbt):
+            ea_gpbt.load_state_dict(torch.load(ea_ckpt, map_location=device))
+        else:
+            entanglement_aware_unlearner(
+                model=ea_gpbt,
+                unlearning_teacher=incompetent_teacher,
+                full_trained_teacher=load_base().eval(),
+                retain_data=related_retain,
+                forget_data=forget_train,
+                epochs=args.badteacher_epochs,
+                lr=0.0001,
+                batch_size=args.batch_size,
+                num_workers=args.num_workers,
+                device=device,
+                KL_temperature=1,
+                retain_ce_weight=args.retain_ce_weight,
+            )
+            torch.save(ea_gpbt.state_dict(), ea_ckpt)
+        rows = [row for row in rows if row.get("Method") != "EA-GPBT (ours)"]
         rows.append(full_eval("EA-GPBT (ours)", ea_gpbt))
-        torch.save(ea_gpbt.state_dict(), out_dir / "ea_gpbt.pt")
 
     summary = pd.DataFrame(rows)
     summary.to_csv(out_dir / "unlearning_results.csv", index=False)

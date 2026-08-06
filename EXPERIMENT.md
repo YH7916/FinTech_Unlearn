@@ -162,14 +162,20 @@ python run_experiment.py --out-dir outputs\ea_gpbt_seed42 --batch-size 256 --bas
 
 EA-GPBT 会额外保存 `ea_gpbt.pt`，并在 `unlearning_results.csv` 中写入 `EA-GPBT (ours)`；特征筛选统计会写入 `experiment_meta.json`。当前实现默认以 retain 训练集的 30% 作为候选重点保护集，建议后续用 `0.1/0.3/0.5` 做比例消融。
 
-## 最终完整实验：Gold-5 与 full MIA
+## 最终完整实验：Gold-5、full MIA 与 EA-GPBT
 
-已保存到 `results/full_complete_gold5_fullmia/`。这版作为当前最终主结果：Gold Model 训练 `5` 个 epoch，Amnesiac 训练 `3` 个 epoch，MIA 使用完整样本评估（`--mia-max-samples 0`），并包含 `lambda = 0.5 / 1 / 2` 消融。
+已保存到 `results/full_complete_gold5_fullmia/`。这版作为当前最终主结果：Gold Model 训练 `5` 个 epoch，Amnesiac 训练 `3` 个 epoch，MIA 使用完整样本评估（`--mia-max-samples 0`），包含 `lambda = 0.5 / 1 / 2` 消融，并补充最新 EA-GPBT 改进方案。
 
 运行命令：
 
 ```powershell
 python run_experiment.py --out-dir outputs\full_complete_gold5_fullmia --batch-size 256 --base-epochs 5 --gold-epochs 5 --amnesiac-epochs 3 --badteacher-epochs 1 --retain-ce-weights 0.5 1 2 --mia-max-samples 0
+```
+
+EA-GPBT 补跑命令（复用已有 baseline CSV 和 base checkpoint，不重复训练已完成方法）：
+
+```powershell
+python run_experiment.py --out-dir outputs\full_complete_gold5_fullmia --batch-size 256 --base-epochs 5 --gold-epochs 5 --amnesiac-epochs 3 --badteacher-epochs 1 --retain-ce-weights 0.5 1 2 --mia-max-samples 0 --only-ea-gpbt --baseline-results results\full_complete_gold5_fullmia\unlearning_results.csv --related-retain-ratio 0.3 --force-ea-gpbt
 ```
 
 核心结果：
@@ -183,6 +189,10 @@ python run_experiment.py --out-dir outputs\full_complete_gold5_fullmia --batch-s
 | Bad Teacher + Retain lambda=0.5 | 25.00 | 52.69 | 0.390 | 0.760 |
 | Bad Teacher + Retain lambda=1 | 23.00 | 53.83 | 0.316 | 0.722 |
 | Bad Teacher + Retain lambda=2 | 36.00 | 54.64 | 0.392 | 0.682 |
+| EA-GPBT (ours) | 6.00 | 47.75 | 0.042 | 0.864 |
 
-当前最终结论：`lambda=1` 是 retain-aware 方法中最平衡的一版。相比标准 Bad Teacher，Forget Acc 从 `25.00%` 降到 `23.00%`，Retain Acc 从 `47.69%` 提升到 `53.83%`，MIA 从 `0.328` 降到 `0.316`。说明 retain 真实标签约束可以在增强目标类遗忘的同时，提高非遗忘知识保留能力，并略微降低成员信息残留。
+当前最终结论分两层：
+
+1. `Bad Teacher + Retain lambda=1` 是 retain-aware 方法中最平衡的一版。相比标准 Bad Teacher，Forget Acc 从 `25.00%` 降到 `23.00%`，Retain Acc 从 `47.69%` 提升到 `53.83%`，MIA 从 `0.328` 降到 `0.316`。说明 retain 真实标签约束可以在增强目标类遗忘的同时，提高非遗忘知识保留能力，并略微降低成员信息残留。
+2. EA-GPBT 是更激进的隐私/遗忘方案。它取得 Forget Acc `6.00%`、MIA `0.042`、ZRF `0.864`，在近似逆学习方法中遗忘和隐私指标最好；但 Retain Acc 为 `47.75%`，低于 `lambda=1` 的 `53.83%`。因此报告中应把它定位为“更强遗忘、更强隐私，但保留性能收益有限”的新改进方案，而不是单纯替代 `lambda=1`。
 

@@ -6,3 +6,4 @@ Bad Teacher,25.0,47.69,0.328,0.774
 Bad Teacher + Retain lambda=0.5,25.0,52.69,0.39,0.76
 Bad Teacher + Retain lambda=1,23.0,53.83,0.316,0.722
 Bad Teacher + Retain lambda=2,36.0,54.64,0.392,0.682
+EA-GPBT (ours),6.0,47.75,0.042,0.864

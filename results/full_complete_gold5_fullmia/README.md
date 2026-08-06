@@ -7,7 +7,8 @@ Compared with previous intermediate runs, this version removes the main shortcut
 - Gold Model is trained for `5` epochs;
 - Amnesiac is trained for `3` epochs;
 - retain-aware lambda ablation is run for `lambda = 0.5, 1, 2`;
-- MIA uses the improved multi-feature evaluator with no sample cap (`--mia-max-samples 0`).
+- MIA uses the improved multi-feature evaluator with no sample cap (`--mia-max-samples 0`);
+- EA-GPBT is added as the latest entanglement-aware gradient-projected method.
 
 ## Setup
 
@@ -21,11 +22,19 @@ Compared with previous intermediate runs, this version removes the main shortcut
 - Retain train subset size: `14850`
 - MIA max samples per split: unlimited
 - Gold model epochs: `5`
+- EA-GPBT related retain ratio: `0.3`
+- EA-GPBT related retain samples: `14850 / 49500`
 
 Command:
 
 ```powershell
 python run_experiment.py --out-dir outputs\full_complete_gold5_fullmia --batch-size 256 --base-epochs 5 --gold-epochs 5 --amnesiac-epochs 3 --badteacher-epochs 1 --retain-ce-weights 0.5 1 2 --mia-max-samples 0
+```
+
+EA-GPBT was then added without repeating the completed baselines:
+
+```powershell
+python run_experiment.py --out-dir outputs\full_complete_gold5_fullmia --batch-size 256 --base-epochs 5 --gold-epochs 5 --amnesiac-epochs 3 --badteacher-epochs 1 --retain-ce-weights 0.5 1 2 --mia-max-samples 0 --only-ea-gpbt --baseline-results results\full_complete_gold5_fullmia\unlearning_results.csv --related-retain-ratio 0.3 --force-ea-gpbt
 ```
 
 ## Main result
@@ -39,6 +48,7 @@ python run_experiment.py --out-dir outputs\full_complete_gold5_fullmia --batch-s
 | Bad Teacher + Retain lambda=0.5 | 25.00 | 52.69 | 0.390 | 0.760 |
 | Bad Teacher + Retain lambda=1 | 23.00 | 53.83 | 0.316 | 0.722 |
 | Bad Teacher + Retain lambda=2 | 36.00 | 54.64 | 0.392 | 0.682 |
+| EA-GPBT (ours) | 6.00 | 47.75 | 0.042 | 0.864 |
 
 ## Conclusion
 
@@ -49,5 +59,7 @@ python run_experiment.py --out-dir outputs\full_complete_gold5_fullmia --batch-s
 - MIA decreases from `0.328` to `0.316`, indicating slightly lower membership leakage under the improved full MIA evaluator.
 
 The lambda ablation shows the expected trade-off. `lambda=2` reaches the highest Retain Acc (`54.64%`) but weakens forgetting (`36.00%` Forget Acc). `lambda=0.5` keeps the same Forget Acc as Bad Teacher (`25.00%`) and improves Retain Acc to `52.69%`. Overall, `lambda=1` is the recommended setting because it improves forgetting, retention, and MIA simultaneously relative to standard Bad Teacher.
+
+EA-GPBT further changes the trade-off. It reaches the strongest forgetting/privacy scores among approximate unlearning methods: Forget Acc `6.00%`, MIA `0.042`, and ZRF `0.864`. This makes it close to Amnesiac on forgetting (`6.00%` vs `7.00%`) while producing a stronger ZRF score. Its Retain Acc is `47.75%`, so it is not the best choice if the main objective is maximizing retained-class accuracy; it is best interpreted as the aggressive privacy/forgetting variant.
 
 The Gold Model is now a complete 5-epoch reference: it achieves `0.00%` Forget Acc, `55.59%` Retain Acc, and `0.002` MIA, which provides a meaningful target for approximate unlearning methods.
