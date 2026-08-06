@@ -198,3 +198,152 @@ def blindspot_unlearner_retain_aware(
         print(
             "Epoch {} Retain-Aware Unlearning Loss {}".format(epoch + 1, running_loss / max(num_samples, 1))
         )
+
+
+def _flatten_grads(grads, params):
+    """Flatten a possibly sparse/partial autograd result into one vector."""
+    chunks = []
+    for grad, param in zip(grads, params):
+        if grad is None:
+            chunks.append(torch.zeros_like(param).reshape(-1))
+        else:
+            chunks.append(grad.detach().reshape(-1))
+    return torch.cat(chunks)
+
+
+def _assign_flat_grads(params, flat_grad):
+    """Assign a flattened gradient vector back to model parameters."""
+    offset = 0
+    for param in params:
+        size = param.numel()
+        param.grad = flat_grad[offset : offset + size].view_as(param).clone()
+        offset += size
+
+
+def entanglement_aware_unlearner(
+    model,
+    unlearning_teacher,
+    full_trained_teacher,
+    retain_data,
+    forget_data,
+    epochs=1,
+    lr=0.0001,
+    batch_size=256,
+    num_workers=0,
+    device="cuda",
+    KL_temperature=1,
+    retain_ce_weight=1.0,
+):
+    """Unlearn with retain/forget gradient conflict projection.
+
+    The standard retain-aware Bad Teacher combines two objectives with a
+    scalar coefficient. This variant keeps the same teacher objectives but
+    computes their gradients separately. When the forget gradient conflicts
+    with the related-retain gradient, the conflicting component is removed
+    before the update. Each objective is then normalized so the update is
+    controlled by direction rather than a hand-tuned global loss scale.
+
+    ``retain_data`` should contain retain samples selected by feature
+    similarity to the forget set. Forget batches are replayed to match the
+    number of retain batches, making the projected update present throughout
+    an unlearning epoch.
+    """
+    if len(retain_data) == 0 or len(forget_data) == 0:
+        raise ValueError("retain_data and forget_data must both be non-empty")
+
+    retain_loader = DataLoader(
+        retain_data,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=(device == "cuda"),
+    )
+    forget_loader = DataLoader(
+        forget_data,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=(device == "cuda"),
+    )
+
+    params = [param for param in model.parameters() if param.requires_grad]
+    optimizer = torch.optim.Adam(params, lr=lr)
+    unlearning_teacher.eval()
+    full_trained_teacher.eval()
+
+    for epoch in range(epochs):
+        model.train()
+        retain_iter = iter(retain_loader)
+        forget_iter = iter(forget_loader)
+        num_steps = max(len(retain_loader), len(forget_loader))
+        running_loss = 0.0
+
+        for _ in range(num_steps):
+            try:
+                retain_batch = next(retain_iter)
+            except StopIteration:
+                retain_iter = iter(retain_loader)
+                retain_batch = next(retain_iter)
+            try:
+                forget_batch = next(forget_iter)
+            except StopIteration:
+                forget_iter = iter(forget_loader)
+                forget_batch = next(forget_iter)
+
+            retain_x = retain_batch[0].to(device)
+            retain_clabel = retain_batch[2].long().to(device)
+            forget_x = forget_batch[0].to(device)
+
+            with torch.no_grad():
+                retain_teacher_logits = full_trained_teacher(retain_x)
+                forget_teacher_logits = unlearning_teacher(forget_x)
+                forget_full_teacher_logits = full_trained_teacher(forget_x)
+
+            retain_output = model(retain_x)
+            retain_flags = torch.zeros(retain_output.size(0), device=device)
+            retain_kd = UnlearnerLoss(
+                output=retain_output,
+                labels=retain_flags,
+                full_teacher_logits=retain_teacher_logits,
+                unlearn_teacher_logits=retain_teacher_logits,
+                KL_temperature=KL_temperature,
+            )
+            retain_ce = F.cross_entropy(retain_output, retain_clabel)
+            retain_loss = retain_kd + retain_ce_weight * retain_ce
+            retain_grads = torch.autograd.grad(retain_loss, params, allow_unused=True)
+
+            forget_output = model(forget_x)
+            forget_flags = torch.ones(forget_output.size(0), device=device)
+            forget_loss = UnlearnerLoss(
+                output=forget_output,
+                labels=forget_flags,
+                full_teacher_logits=forget_full_teacher_logits,
+                unlearn_teacher_logits=forget_teacher_logits,
+                KL_temperature=KL_temperature,
+            )
+            forget_grads = torch.autograd.grad(forget_loss, params, allow_unused=True)
+
+            retain_vector = _flatten_grads(retain_grads, params)
+            forget_vector = _flatten_grads(forget_grads, params)
+            retain_norm = retain_vector.norm().clamp_min(1e-12)
+
+            dot = torch.dot(forget_vector, retain_vector)
+            if dot < 0:
+                forget_vector = forget_vector - (dot / retain_norm.square()) * retain_vector
+
+            # Normalize both objectives so no fixed lambda is required to
+            # compensate for their different raw loss scales.
+            forget_vector = forget_vector / forget_vector.norm().clamp_min(1e-12)
+            retain_vector = retain_vector / retain_norm
+            combined_vector = forget_vector + retain_vector
+
+            optimizer.zero_grad(set_to_none=True)
+            _assign_flat_grads(params, combined_vector)
+            optimizer.step()
+            running_loss += retain_loss.detach().item() + forget_loss.detach().item()
+
+        print(
+            "Epoch {} Entanglement-Aware Unlearning Loss {} (steps={})".format(
+                epoch + 1, running_loss / max(num_steps, 1), num_steps
+            )
+        )

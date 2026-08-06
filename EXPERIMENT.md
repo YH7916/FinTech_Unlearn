@@ -137,3 +137,27 @@ python run_experiment.py --out-dir outputs\full_complete_gold1 --batch-size 256 
 | Bad Teacher + Retain lambda=2 | 35.00 | 55.76 | 0.388 | 0.680 |
 
 当前推荐把 `lambda=1` 作为 retain-aware 主设置：相比 Bad Teacher，Forget Acc 基本接近（`28.00%` vs `27.00%`），Retain Acc 从 `47.51%` 提升到 `54.54%`，MIA 从 `0.616` 降到 `0.400`。`lambda=2` 的 Retain Acc 更高，但 Forget Acc 升到 `35.00%`，遗忘更保守。
+
+## Entanglement-Aware Gradient-Projected Bad Teacher
+
+新增 `--run-ea-gpbt` 后，实验会在现有 baseline 后追加 EA-GPBT：
+
+1. 使用原模型倒数第二层特征，计算 retain 样本与 forget 集的最大余弦相似度；
+2. 选择最相似的 retain 子集作为重点保护集；
+3. 分别计算 forget 和 related-retain 梯度；
+4. 当两者冲突时，将 forget 梯度投影到 retain 梯度的正交方向；
+5. 对两个梯度分别归一化后更新，减少对固定全局 lambda 的依赖。
+
+推荐先运行 synthetic smoke test：
+
+```powershell
+python run_experiment.py --synthetic --quick --skip-gold --run-ea-gpbt --out-dir outputs\ea_smoke
+```
+
+正式运行示例：
+
+```powershell
+python run_experiment.py --out-dir outputs\ea_gpbt_seed42 --batch-size 256 --base-epochs 5 --gold-epochs 5 --amnesiac-epochs 3 --badteacher-epochs 1 --run-ea-gpbt --related-retain-ratio 0.3 --seed 42
+```
+
+EA-GPBT 会额外保存 `ea_gpbt.pt`，并在 `unlearning_results.csv` 中写入 `EA-GPBT (ours)`；特征筛选统计会写入 `experiment_meta.json`。当前实现默认以 retain 训练集的 30% 作为候选重点保护集，建议后续用 `0.1/0.3/0.5` 做比例消融。
