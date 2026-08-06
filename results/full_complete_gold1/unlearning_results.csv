@@ -1,0 +1,8 @@
+Method,Forget_Acc,Retain_Acc,MIA,ZRF
+Original,55.0,47.14,0.716,0.549
+Gold,0.0,22.51,0.442,0.733
+Amnesiac,15.0,56.94,0.156,0.679
+Bad Teacher,27.0,47.51,0.616,0.769
+Bad Teacher + Retain lambda=0.5,31.0,51.93,0.396,0.745
+Bad Teacher + Retain lambda=1,28.0,54.54,0.4,0.72
+Bad Teacher + Retain lambda=2,35.0,55.76,0.388,0.68

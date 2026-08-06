@@ -36,7 +36,20 @@ def parse_args():
     parser.add_argument("--amnesiac-epochs", type=int, default=3)
     parser.add_argument("--badteacher-epochs", type=int, default=1)
     parser.add_argument("--retain-ce-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--retain-ce-weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Run retain-aware Bad Teacher for multiple lambda values, e.g. --retain-ce-weights 0.5 1 2.",
+    )
     parser.add_argument("--retain-subset-ratio", type=float, default=0.3)
+    parser.add_argument(
+        "--mia-max-samples",
+        type=int,
+        default=2000,
+        help="Maximum samples per split for MIA feature extraction. Use 0 to disable the cap.",
+    )
     parser.add_argument("--quick", action="store_true", help="Run a small CPU-friendly pipeline check.")
     parser.add_argument("--max-retain-train", type=int, default=None)
     parser.add_argument("--max-forget-train", type=int, default=None)
@@ -273,6 +286,8 @@ def main():
         "num_forget_valid": len(forget_valid_idx),
         "num_retain_valid": len(retain_valid_idx),
         "num_retain_train_subset": len(retain_train_subset_idx),
+        "retain_ce_weights": args.retain_ce_weights or [args.retain_ce_weight],
+        "mia_max_samples": args.mia_max_samples,
     }
     (out_dir / "experiment_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(json.dumps(meta, indent=2))
@@ -307,8 +322,14 @@ def main():
         model.eval()
         forget_acc = evaluate(model, loaders["forget_valid"], device)["Acc"]
         retain_acc = evaluate(model, loaders["retain_valid"], device)["Acc"]
+        mia_max_samples = args.mia_max_samples if args.mia_max_samples > 0 else None
         mia = get_membership_attack_prob(
-            loaders["retain_train_subset"], loaders["forget_train"], loaders["retain_valid"], model, device
+            loaders["retain_train_subset"],
+            loaders["forget_train"],
+            loaders["retain_valid"],
+            model,
+            device,
+            max_samples=mia_max_samples,
         )
         zrf = compute_zrf(model, incompetent_teacher, loaders["forget_valid"], device)
         row = {
@@ -359,23 +380,32 @@ def main():
     rows.append(full_eval("Bad Teacher", badteacher))
     torch.save(badteacher.state_dict(), out_dir / "badteacher.pt")
 
-    retain_aware = load_base()
-    blindspot_unlearner_retain_aware(
-        model=retain_aware,
-        unlearning_teacher=incompetent_teacher,
-        full_trained_teacher=load_base().eval(),
-        retain_data=retain_train_subset,
-        forget_data=forget_train,
-        epochs=args.badteacher_epochs,
-        lr=0.0001,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        device=device,
-        KL_temperature=1,
-        retain_ce_weight=args.retain_ce_weight,
-    )
-    rows.append(full_eval("Bad Teacher + Retain (Ours)", retain_aware))
-    torch.save(retain_aware.state_dict(), out_dir / "retain_aware_badteacher.pt")
+    retain_ce_weights = args.retain_ce_weights or [args.retain_ce_weight]
+    for retain_ce_weight in retain_ce_weights:
+        retain_aware = load_base()
+        blindspot_unlearner_retain_aware(
+            model=retain_aware,
+            unlearning_teacher=incompetent_teacher,
+            full_trained_teacher=load_base().eval(),
+            retain_data=retain_train_subset,
+            forget_data=forget_train,
+            epochs=args.badteacher_epochs,
+            lr=0.0001,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            device=device,
+            KL_temperature=1,
+            retain_ce_weight=retain_ce_weight,
+        )
+        if len(retain_ce_weights) == 1:
+            method_name = "Bad Teacher + Retain (Ours)"
+            ckpt_name = "retain_aware_badteacher.pt"
+        else:
+            method_name = f"Bad Teacher + Retain lambda={retain_ce_weight:g}"
+            lambda_tag = f"{retain_ce_weight:g}".replace(".", "p")
+            ckpt_name = f"retain_aware_badteacher_lambda_{lambda_tag}.pt"
+        rows.append(full_eval(method_name, retain_aware))
+        torch.save(retain_aware.state_dict(), out_dir / ckpt_name)
 
     summary = pd.DataFrame(rows)
     summary.to_csv(out_dir / "unlearning_results.csv", index=False)

@@ -1,6 +1,9 @@
 from torch.nn import functional as F
 import torch
 import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
 
@@ -16,14 +19,13 @@ def entropy(p, dim=-1, keepdim=False):
 # --------------------------------------------------------------------------- #
 # Metric 1: Membership Inference Attack (MIA)
 # --------------------------------------------------------------------------- #
-# Idea: an attacker only observes a model's output confidence. If a model was
-# trained on a sample it tends to be *more* confident (lower prediction
-# entropy) than on unseen data. We train a simple SVC attacker to separate
-# "members" (retain-train data the model was trained on) from "non-members"
-# (held-out test data), using per-sample entropy as the single feature, and
-# then ask it about the *forget* samples. After successful unlearning the
-# forget samples should look like non-members, so the fraction still flagged as
-# members drops towards the non-member baseline.
+# Idea: an attacker observes a model's output behaviour. If a model was trained
+# on a sample it tends to be more confident, lower-loss, and often correct on
+# that sample compared with unseen data. We train a light-weight binary attacker
+# to separate "members" (retain-train data the model was trained on) from
+# "non-members" (held-out test data), then ask it about the forget samples.
+# After successful unlearning the forget samples should look like non-members,
+# so the fraction still flagged as members drops towards the non-member baseline.
 # --------------------------------------------------------------------------- #
 @torch.no_grad()
 def collect_prob(data_loader, model, device):
@@ -37,27 +39,85 @@ def collect_prob(data_loader, model, device):
     return torch.cat(probs)
 
 
-def get_membership_attack_data(retain_loader, forget_loader, test_loader, model, device):
+@torch.no_grad()
+def collect_attack_features(data_loader, model, device, max_samples=None):
+    """Collect multi-feature black-box attack signals.
+
+    Features:
+      1. prediction entropy
+      2. maximum predicted probability
+      3. top-1 minus top-2 probability gap
+      4. ground-truth class probability
+      5. per-sample cross-entropy loss
+      6. correctness indicator
+
+    The repository datasets return ``(image, fine_label, coarse_label)`` and the
+    classifier predicts the 20 CIFAR-100 coarse labels, so the coarse label is
+    used as the ground truth for features 4-6.
+    """
+    model.eval()
+    features = []
+    eps = 1e-12
+
+    seen = 0
+    for batch in data_loader:
+        data = batch[0].to(device)
+        output = model(data)
+        prob = F.softmax(output, dim=-1).detach()
+
+        ent = entropy(prob).unsqueeze(1)
+        top2 = torch.topk(prob, k=2, dim=1).values
+        max_prob = top2[:, 0:1]
+        margin = (top2[:, 0] - top2[:, 1]).unsqueeze(1)
+
+        # Prefer the coarse label because the model is a 20-way classifier.
+        if len(batch) >= 3:
+            labels = batch[2].to(device)
+        else:
+            labels = batch[1].to(device)
+
+        labels = labels.long()
+        row_idx = torch.arange(prob.size(0), device=device)
+        true_prob = prob[row_idx, labels].clamp(min=eps).unsqueeze(1)
+        sample_loss = (-true_prob.log()).detach()
+        correct = (prob.argmax(dim=1) == labels).float().unsqueeze(1)
+
+        batch_features = torch.cat([ent, max_prob, margin, true_prob, sample_loss, correct], dim=1).cpu()
+        if max_samples is not None:
+            remaining = max_samples - seen
+            if remaining <= 0:
+                break
+            batch_features = batch_features[:remaining]
+        features.append(batch_features)
+        seen += len(batch_features)
+
+        if max_samples is not None and seen >= max_samples:
+            break
+
+    return torch.cat(features).numpy()
+
+
+def get_membership_attack_data(retain_loader, forget_loader, test_loader, model, device, max_samples=None):
     """Build (feature, label) sets for the membership-inference attacker.
 
     Members     (label 1): retain-train samples (seen during training).
     Non-members (label 0): held-out test samples (never seen).
     Query set             : forget-train samples (were members before unlearning).
-    Feature               : per-sample prediction entropy.
+    Feature               : confidence / entropy / loss / correctness signals.
     """
-    retain_prob = collect_prob(retain_loader, model, device)
-    forget_prob = collect_prob(forget_loader, model, device)
-    test_prob = collect_prob(test_loader, model, device)
+    retain_features = collect_attack_features(retain_loader, model, device, max_samples=max_samples)
+    forget_features = collect_attack_features(forget_loader, model, device, max_samples=max_samples)
+    test_features = collect_attack_features(test_loader, model, device, max_samples=max_samples)
 
-    X_r = torch.cat([entropy(retain_prob), entropy(test_prob)]).numpy().reshape(-1, 1)
-    Y_r = np.concatenate([np.ones(len(retain_prob)), np.zeros(len(test_prob))])
+    X_r = np.concatenate([retain_features, test_features], axis=0)
+    Y_r = np.concatenate([np.ones(len(retain_features)), np.zeros(len(test_features))])
 
-    X_f = entropy(forget_prob).numpy().reshape(-1, 1)
-    Y_f = np.ones(len(forget_prob))
+    X_f = forget_features
+    Y_f = np.ones(len(forget_features))
     return X_f, Y_f, X_r, Y_r
 
 
-def get_membership_attack_prob(retain_loader, forget_loader, test_loader, model, device):
+def get_membership_attack_prob(retain_loader, forget_loader, test_loader, model, device, max_samples=None):
     """Fraction of forget samples the attacker still classifies as 'member'.
 
     Lower is better: a value close to the non-member baseline means the model
@@ -65,11 +125,20 @@ def get_membership_attack_prob(retain_loader, forget_loader, test_loader, model,
     to 1 means the forget information is still fully recoverable.
     """
     X_f, Y_f, X_r, Y_r = get_membership_attack_data(
-        retain_loader, forget_loader, test_loader, model, device
+        retain_loader, forget_loader, test_loader, model, device, max_samples=max_samples
     )
-    clf = SVC(C=3, gamma="auto", kernel="rbf")
-    clf.fit(X_r, Y_r)
-    results = clf.predict(X_f)
+    try:
+        clf = make_pipeline(
+            StandardScaler(),
+            LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42),
+        )
+        clf.fit(X_r, Y_r)
+        results = clf.predict(X_f)
+    except Exception:
+        # Keep a simple fallback for very small smoke-test datasets.
+        clf = SVC(C=3, gamma="auto", kernel="rbf")
+        clf.fit(X_r, Y_r)
+        results = clf.predict(X_f)
     return float(results.mean())
 
 

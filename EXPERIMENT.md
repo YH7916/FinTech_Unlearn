@@ -113,3 +113,27 @@ python run_experiment.py --skip-gold --out-dir outputs\full_no_gold --batch-size
 | Bad Teacher + Retain (Ours) | 23.00 | 54.25 | 1.000 | 0.702 |
 
 该结果更适合作为汇报主结果：`Bad Teacher + Retain (Ours)` 与 `Bad Teacher` 保持接近的遗忘效果，Forget Acc 分别为 `23.00%` 和 `22.00%`；同时 Retain Acc 从 `47.67%` 提升到 `54.25%`。因此这版结果应表述为“在基本维持遗忘效果的同时提升非遗忘知识保留能力”，不要表述为“遗忘更强”。
+
+## 补全实验：Gold-1 与 lambda 消融
+
+已保存到 `results/full_complete_gold1/`。这版补齐了 Gold Model 对照、`lambda = 0.5 / 1 / 2` 消融，并将 MIA 从单一熵特征升级为多特征攻击器。为控制运行时间，本次 Gold Model 训练 `1` 个 epoch，因此它是可运行参照点，不是充分训练后的最终上界。
+
+运行命令：
+
+```powershell
+python run_experiment.py --out-dir outputs\full_complete_gold1 --batch-size 256 --base-epochs 5 --gold-epochs 1 --amnesiac-epochs 1 --badteacher-epochs 1 --retain-ce-weights 0.5 1 2 --mia-max-samples 1000
+```
+
+核心结果：
+
+| Method | Forget Acc ↓ | Retain Acc ↑ | MIA ↓ | ZRF ↑ |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 55.00 | 47.14 | 0.716 | 0.549 |
+| Gold | 0.00 | 22.51 | 0.442 | 0.733 |
+| Amnesiac | 15.00 | 56.94 | 0.156 | 0.679 |
+| Bad Teacher | 27.00 | 47.51 | 0.616 | 0.769 |
+| Bad Teacher + Retain lambda=0.5 | 31.00 | 51.93 | 0.396 | 0.745 |
+| Bad Teacher + Retain lambda=1 | 28.00 | 54.54 | 0.400 | 0.720 |
+| Bad Teacher + Retain lambda=2 | 35.00 | 55.76 | 0.388 | 0.680 |
+
+当前推荐把 `lambda=1` 作为 retain-aware 主设置：相比 Bad Teacher，Forget Acc 基本接近（`28.00%` vs `27.00%`），Retain Acc 从 `47.51%` 提升到 `54.54%`，MIA 从 `0.616` 降到 `0.400`。`lambda=2` 的 Retain Acc 更高，但 Forget Acc 升到 `35.00%`，遗忘更保守。
