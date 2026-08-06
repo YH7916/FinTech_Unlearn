@@ -67,9 +67,18 @@ class ResNet18(nn.Module):
         self.drop = nn.Dropout()
         self.final = nn.Linear(in_features,num_classes)
     
-    def forward(self,x):
+    def forward_features(self, x):
+        """Return the penultimate representation used by the classifier.
+
+        Exposing this representation lets unlearning methods identify retain
+        samples that are close to the forget set without changing inference
+        behaviour.
+        """
         x = self.base(x)
-        x = self.drop(x.view(-1,self.final.in_features))
+        return x.view(-1, self.final.in_features)
+
+    def forward(self, x):
+        x = self.drop(self.forward_features(x))
         return self.final(x)
     
 class AllCNN(nn.Module):

@@ -18,6 +18,7 @@ from model import ResNet18
 from unlearn import (
     blindspot_unlearner,
     blindspot_unlearner_retain_aware,
+    entanglement_aware_unlearner,
     fit_one_unlearning_cycle,
 )
 from utils import evaluate, fit_one_cycle
@@ -60,6 +61,17 @@ def parse_args():
     parser.add_argument("--synthetic", action="store_true", help="Use random in-memory data for a fast smoke test.")
     parser.add_argument("--skip-gold", action="store_true", help="Skip Gold retrain to save time.")
     parser.add_argument("--force-retrain", action="store_true", help="Ignore existing checkpoints and retrain.")
+    parser.add_argument(
+        "--run-ea-gpbt",
+        action="store_true",
+        help="Also run Entanglement-Aware Gradient-Projected Bad Teacher.",
+    )
+    parser.add_argument(
+        "--related-retain-ratio",
+        type=float,
+        default=0.3,
+        help="Fraction of retain training samples selected by feature similarity for EA-GPBT.",
+    )
     return parser.parse_args()
 
 
@@ -134,6 +146,9 @@ class TinyCNN(nn.Module):
     def forward(self, x):
         return self.net(x)
 
+    def forward_features(self, x):
+        return self.net[:-1](x)
+
 
 def fine_label_to_coarse(fine_label):
     coarse_map = {
@@ -181,6 +196,63 @@ def make_loader(dataset, batch_size, shuffle, num_workers, pin_memory):
     )
 
 
+@torch.no_grad()
+def collect_feature_vectors(dataset, model, device, batch_size, num_workers, pin_memory):
+    """Collect penultimate representations for retain/forget similarity search."""
+    loader = make_loader(dataset, batch_size, False, num_workers, pin_memory)
+    was_training = model.training
+    model.eval()
+    vectors = []
+    for batch in loader:
+        images = batch[0].to(device)
+        features = model.forward_features(images)
+        vectors.append(features.flatten(1).detach().cpu())
+    model.train(was_training)
+    if not vectors:
+        raise ValueError("Cannot select related retain samples from an empty dataset")
+    return torch.cat(vectors, dim=0)
+
+
+def select_related_retain_subset(
+    retain_data,
+    forget_data,
+    model,
+    device,
+    ratio,
+    batch_size,
+    num_workers,
+    pin_memory,
+):
+    """Select retain samples closest to the forget set in feature space.
+
+    A retain sample is scored by its maximum cosine similarity to any forget
+    sample. Selecting the top scores focuses the preservation objective on
+    the retain examples most likely to be damaged by forgetting.
+    """
+    if not 0 < ratio <= 1:
+        raise ValueError("related-retain-ratio must be in the interval (0, 1]")
+
+    retain_features = collect_feature_vectors(
+        retain_data, model, device, batch_size, num_workers, pin_memory
+    )
+    forget_features = collect_feature_vectors(
+        forget_data, model, device, batch_size, num_workers, pin_memory
+    )
+    retain_features = torch.nn.functional.normalize(retain_features, dim=1)
+    forget_features = torch.nn.functional.normalize(forget_features, dim=1)
+    similarity = retain_features @ forget_features.T
+    scores = similarity.max(dim=1).values
+    related_count = max(1, min(len(retain_data), int(round(ratio * len(retain_data)))))
+    _, selected = torch.topk(scores, k=related_count, largest=True, sorted=False)
+    selected_indices = selected.tolist()
+    return Subset(retain_data, selected_indices), {
+        "candidate_count": len(retain_data),
+        "selected_count": related_count,
+        "mean_similarity": float(scores[selected].mean().item()),
+        "max_similarity": float(scores[selected].max().item()),
+    }
+
+
 def load_or_train(path, train_fn, force_retrain):
     if path.exists() and not force_retrain:
         return False
@@ -220,6 +292,8 @@ def plot_results(summary, out_dir):
 
 def main():
     args = parse_args()
+    if not 0 < args.related_retain_ratio <= 1:
+        raise ValueError("--related-retain-ratio must be in the interval (0, 1]")
     if args.quick:
         args.base_epochs = min(args.base_epochs, 1)
         args.gold_epochs = min(args.gold_epochs, 1)
@@ -288,6 +362,8 @@ def main():
         "num_retain_train_subset": len(retain_train_subset_idx),
         "retain_ce_weights": args.retain_ce_weights or [args.retain_ce_weight],
         "mia_max_samples": args.mia_max_samples,
+        "run_ea_gpbt": args.run_ea_gpbt,
+        "related_retain_ratio": args.related_retain_ratio,
     }
     (out_dir / "experiment_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(json.dumps(meta, indent=2))
@@ -406,6 +482,39 @@ def main():
             ckpt_name = f"retain_aware_badteacher_lambda_{lambda_tag}.pt"
         rows.append(full_eval(method_name, retain_aware))
         torch.save(retain_aware.state_dict(), out_dir / ckpt_name)
+
+    if args.run_ea_gpbt:
+        print("Selecting retain samples related to the forget set for EA-GPBT...")
+        related_retain, related_stats = select_related_retain_subset(
+            retain_data=retain_train,
+            forget_data=forget_train,
+            model=original,
+            device=device,
+            ratio=args.related_retain_ratio,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            pin_memory=pin_memory,
+        )
+        meta["ea_gpbt_related_stats"] = related_stats
+        (out_dir / "experiment_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        ea_gpbt = load_base()
+        entanglement_aware_unlearner(
+            model=ea_gpbt,
+            unlearning_teacher=incompetent_teacher,
+            full_trained_teacher=load_base().eval(),
+            retain_data=related_retain,
+            forget_data=forget_train,
+            epochs=args.badteacher_epochs,
+            lr=0.0001,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            device=device,
+            KL_temperature=1,
+            retain_ce_weight=args.retain_ce_weight,
+        )
+        rows.append(full_eval("EA-GPBT (ours)", ea_gpbt))
+        torch.save(ea_gpbt.state_dict(), out_dir / "ea_gpbt.pt")
 
     summary = pd.DataFrame(rows)
     summary.to_csv(out_dir / "unlearning_results.csv", index=False)
